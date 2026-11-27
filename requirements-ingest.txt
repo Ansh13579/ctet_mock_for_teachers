@@ -1,0 +1,4 @@
+-r requirements.txt
+Pillow>=11,<13
+pypdfium2>=5.15.2,<6
+pytesseract>=0.3.13,<1

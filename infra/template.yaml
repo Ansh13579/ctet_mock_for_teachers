@@ -1,0 +1,442 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: Abhyas CTET pilot - Lambda, Bedrock, DynamoDB and private S3 storage.
+
+Parameters:
+  EnableSemanticSearch:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: Optional local CPU multilingual vectors. Build with deploy_aws.ps1 -SemanticSearch first.
+  BedrockModelId:
+    Type: String
+    Default: amazon.nova-lite-v1:0
+    AllowedValues: [amazon.nova-lite-v1:0, amazon.nova-pro-v1:0]
+    Description: Amazon Nova on-demand inference in the stack region.
+  ReadingDatabaseHost:
+    Type: String
+    Default: ''
+    AllowedPattern: '^$|^[a-z0-9.-]+\.rds\.amazonaws\.com$'
+    Description: Aurora PostgreSQL Express writer endpoint for the Related Reading cache.
+  ReadingDatabaseResourceId:
+    Type: String
+    Default: ''
+    AllowedPattern: '^$|^cluster-[A-Z0-9]+$'
+    Description: Aurora cluster resource ID for the Related Reading runtime IAM policy.
+  EnableGeneration:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+    Description: Enable guarded generation after the retrieval index is uploaded; false pauses new generation.
+  BudgetEmail:
+    Type: String
+    Default: ''
+    Description: Optional address for monthly AWS cost alerts; alerts do not stop spending.
+  MonthlyAwsBudget:
+    Type: Number
+    Default: 30
+    MinValue: 1
+    Description: AWS cost alert threshold in USD, before credits. Not a hard limit.
+  LibrarySha256:
+    Type: String
+    Default: ''
+    AllowedPattern: '^$|^[a-f0-9]{64}$'
+    Description: SHA-256 from build/assets/index-manifest.json. The runtime verifies the downloaded index.
+  ReserveFunctionConcurrency:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: False suits low-quota new accounts. True reserves API5/worker1 when the account quota permits it.
+
+Conditions:
+  HasBudgetEmail: !Not [!Equals [!Ref BudgetEmail, '']]
+  ReserveConcurrency: !Equals [!Ref ReserveFunctionConcurrency, 'true']
+  UsesNovaPro: !Equals [!Ref BedrockModelId, 'amazon.nova-pro-v1:0']
+  HasReadingDatabase: !And
+    - !Not [!Equals [!Ref ReadingDatabaseHost, '']]
+    - !Not [!Equals [!Ref ReadingDatabaseResourceId, '']]
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Architectures: [x86_64]
+    CodeUri: ../build/aws/
+    Environment:
+      Variables:
+        CTET_DEPLOYMENT: aws
+        CTET_STORAGE: dynamodb
+        CTET_DATA_DIR: /tmp/ctet
+        CTET_TABLE_NAME: !Ref StateTable
+        CTET_ASSETS_BUCKET: !Ref AssetsBucket
+        CTET_LIBRARY_S3_KEY: library/index.sqlite3
+        CTET_LIBRARY_SHA256: !Ref LibrarySha256
+        CTET_ENABLE_SEMANTIC: !Ref EnableSemanticSearch
+        CTET_GENERATION_QUEUE_URL: !Ref GenerationQueue
+        CTET_BEDROCK_MODEL_ID: !Ref BedrockModelId
+        CTET_BEDROCK_REGION: !Ref AWS::Region
+        CTET_ENABLE_GENERATION: !Ref EnableGeneration
+        CTET_ALLOWED_HOSTS: !Sub '*.execute-api.${AWS::Region}.amazonaws.com,*.cloudfront.net'
+        CTET_MONTHLY_AI_BUDGET_USD: '15'
+        CTET_DAILY_GENERATION_LIMIT: '8'
+        CTET_USER_DAILY_GENERATION_LIMIT: '2'
+        CTET_MAX_JOB_AI_USD: '0.30'
+        CTET_MAX_OUTPUT_TOKENS: '7000'
+        CTET_MAX_PROMPT_BYTES: '64000'
+        CTET_GENERATION_RETRIES: '1'
+        CTET_COGNITO_USER_POOL_ID: !Ref UserPool
+        CTET_COGNITO_CLIENT_ID: !Ref UserPoolClient
+        LANGSMITH_TRACING: 'false'
+
+Resources:
+  StateTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: RetainExceptOnCreate
+    UpdateReplacePolicy: Retain
+    Properties:
+      AttributeDefinitions:
+        - AttributeName: pk
+          AttributeType: S
+        - AttributeName: sk
+          AttributeType: S
+      KeySchema:
+        - AttributeName: pk
+          KeyType: HASH
+        - AttributeName: sk
+          KeyType: RANGE
+      BillingMode: PROVISIONED
+      ProvisionedThroughput:
+        ReadCapacityUnits: 5
+        WriteCapacityUnits: 5
+      SSESpecification:
+        SSEEnabled: true
+      TimeToLiveSpecification:
+        AttributeName: expires
+        Enabled: true
+
+  AssetsBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: RetainExceptOnCreate
+    UpdateReplacePolicy: Retain
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      LifecycleConfiguration:
+        Rules:
+          - Id: AbortIncompleteUploads
+            Status: Enabled
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 1
+
+  WebBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: RetainExceptOnCreate
+    UpdateReplacePolicy: Retain
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+
+  UserPool:
+    Type: AWS::Cognito::UserPool
+    DeletionPolicy: RetainExceptOnCreate
+    UpdateReplacePolicy: Retain
+    Properties:
+      UserPoolName: !Sub '${AWS::StackName}-students'
+      UserPoolTier: LITE
+      UsernameAttributes: [email]
+      AutoVerifiedAttributes: [email]
+      UsernameConfiguration:
+        CaseSensitive: false
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 12
+          RequireLowercase: true
+          RequireUppercase: true
+          RequireNumbers: true
+          RequireSymbols: true
+      AccountRecoverySetting:
+        RecoveryMechanisms:
+          - Name: verified_email
+            Priority: 1
+      EmailConfiguration:
+        EmailSendingAccount: COGNITO_DEFAULT
+
+  UserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      UserPoolId: !Ref UserPool
+      ClientName: !Sub '${AWS::StackName}-web'
+      GenerateSecret: false
+      ExplicitAuthFlows:
+        - ALLOW_USER_PASSWORD_AUTH
+        - ALLOW_USER_SRP_AUTH
+        - ALLOW_REFRESH_TOKEN_AUTH
+      PreventUserExistenceErrors: ENABLED
+      EnableTokenRevocation: true
+      AccessTokenValidity: 1
+      IdTokenValidity: 1
+      RefreshTokenValidity: 7
+      TokenValidityUnits:
+        AccessToken: hours
+        IdToken: hours
+        RefreshToken: days
+      ReadAttributes: [email, email_verified]
+      WriteAttributes: [email]
+
+  DeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      MessageRetentionPeriod: 1209600
+      SqsManagedSseEnabled: true
+
+  GenerationQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      VisibilityTimeout: 5400
+      MessageRetentionPeriod: 86400
+      ReceiveMessageWaitTimeSeconds: 20
+      SqsManagedSseEnabled: true
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt DeadLetterQueue.Arn
+        maxReceiveCount: 3
+
+  HttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      StageName: '$default'
+      DefaultRouteSettings:
+        ThrottlingBurstLimit: 10
+        ThrottlingRateLimit: 5
+
+  ApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: app.lambda_handler.handler
+      Timeout: 30
+      MemorySize: 1024
+      ReservedConcurrentExecutions: !If [ReserveConcurrency, 5, !Ref AWS::NoValue]
+      EphemeralStorage:
+        Size: 1024
+      Environment:
+        Variables:
+          CTET_READING_DB_HOST: !If [HasReadingDatabase, !Ref ReadingDatabaseHost, '']
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref StateTable
+        - S3ReadPolicy:
+            BucketName: !Ref AssetsBucket
+        - SQSSendMessagePolicy:
+            QueueName: !GetAtt GenerationQueue.QueueName
+        - Statement:
+            - Effect: Allow
+              Action: s3:PutObject
+              Resource: !Sub '${AssetsBucket.Arn}/objects/*'
+            - !If
+              - HasReadingDatabase
+              - Effect: Allow
+                Action: rds-db:connect
+                Resource: !Sub 'arn:${AWS::Partition}:rds-db:${AWS::Region}:${AWS::AccountId}:dbuser:${ReadingDatabaseResourceId}/abhyas_reading'
+              - !Ref AWS::NoValue
+      Events:
+        ApiProxy:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /api/{proxy+}
+            Method: ANY
+
+  WorkerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: app.worker.handler
+      Timeout: 900
+      MemorySize: 1536
+      ReservedConcurrentExecutions: !If [ReserveConcurrency, 1, !Ref AWS::NoValue]
+      EphemeralStorage:
+        Size: 1024
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref StateTable
+        - S3ReadPolicy:
+            BucketName: !Ref AssetsBucket
+        - SQSSendMessagePolicy:
+            QueueName: !GetAtt GenerationQueue.QueueName
+        - Statement:
+            - Effect: Allow
+              Action: s3:PutObject
+              Resource: !Sub '${AssetsBucket.Arn}/objects/*'
+            - Effect: Allow
+              Action:
+                - bedrock:InvokeModel
+              Resource: !Sub 'arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/${BedrockModelId}'
+            - !If
+              - UsesNovaPro
+              - Effect: Allow
+                Action: bedrock:InvokeModel
+                Resource: !Sub 'arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/amazon.nova-lite-v1:0'
+              - !Ref AWS::NoValue
+      Events:
+        GenerationMessages:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt GenerationQueue.Arn
+            BatchSize: 1
+            FunctionResponseTypes: [ReportBatchItemFailures]
+            ScalingConfig: !If
+              - ReserveConcurrency
+              - !Ref AWS::NoValue
+              - MaximumConcurrency: 2
+
+  ApiLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${ApiFunction}'
+      RetentionInDays: 7
+
+  WorkerLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${WorkerFunction}'
+      RetentionInDays: 7
+
+  WebOriginAccess:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub '${AWS::StackName}-web'
+        Description: Private website bucket, readable only through CloudFront.
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  Distribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        Comment: !Sub '${AWS::StackName} CTET pilot'
+        DefaultRootObject: index.html
+        HttpVersion: http2and3
+        IPV6Enabled: true
+        PriceClass: PriceClass_100
+        Origins:
+          - Id: website
+            DomainName: !GetAtt WebBucket.RegionalDomainName
+            OriginAccessControlId: !GetAtt WebOriginAccess.Id
+            S3OriginConfig:
+              OriginAccessIdentity: ''
+          - Id: api
+            DomainName: !Sub '${HttpApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}'
+            CustomOriginConfig:
+              OriginProtocolPolicy: https-only
+              OriginSSLProtocols: [TLSv1.2]
+        DefaultCacheBehavior:
+          TargetOriginId: website
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods: [GET, HEAD, OPTIONS]
+          CachedMethods: [GET, HEAD, OPTIONS]
+          Compress: true
+          CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6
+        CacheBehaviors:
+          - PathPattern: /api/*
+            TargetOriginId: api
+            ViewerProtocolPolicy: https-only
+            AllowedMethods: [GET, HEAD, OPTIONS, PUT, PATCH, POST, DELETE]
+            CachedMethods: [GET, HEAD]
+            Compress: true
+            CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad
+            OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac
+        ViewerCertificate:
+          CloudFrontDefaultCertificate: true
+
+  WebBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref WebBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: CloudFrontReadOnly
+            Effect: Allow
+            Principal:
+              Service: cloudfront.amazonaws.com
+            Action: s3:GetObject
+            Resource: !Sub '${WebBucket.Arn}/*'
+            Condition:
+              StringEquals:
+                AWS:SourceArn: !Sub 'arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${Distribution}'
+
+  MonthlyBudget:
+    Type: AWS::Budgets::Budget
+    Condition: HasBudgetEmail
+    Properties:
+      Budget:
+        BudgetName: !Sub '${AWS::StackName}-monthly'
+        BudgetLimit:
+          Amount: !Ref MonthlyAwsBudget
+          Unit: USD
+        BudgetType: COST
+        TimeUnit: MONTHLY
+        CostTypes:
+          IncludeCredit: false
+          IncludeRefund: false
+        CostFilters:
+          RecordType: [Usage]
+      NotificationsWithSubscribers:
+        - Notification:
+            NotificationType: ACTUAL
+            ComparisonOperator: GREATER_THAN
+            Threshold: 50
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - SubscriptionType: EMAIL
+              Address: !Ref BudgetEmail
+        - Notification:
+            NotificationType: ACTUAL
+            ComparisonOperator: GREATER_THAN
+            Threshold: 80
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - SubscriptionType: EMAIL
+              Address: !Ref BudgetEmail
+
+Outputs:
+  WebsiteUrl:
+    Value: !Sub 'https://${Distribution.DomainName}'
+  DistributionId:
+    Value: !Ref Distribution
+  WebBucketName:
+    Value: !Ref WebBucket
+  AssetsBucketName:
+    Value: !Ref AssetsBucket
+  ApiUrl:
+    Value: !Sub 'https://${HttpApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}'
+  StateTableName:
+    Value: !Ref StateTable
+  CognitoUserPoolId:
+    Value: !Ref UserPool
+  CognitoClientId:
+    Value: !Ref UserPoolClient
+  GenerationQueueUrl:
+    Value: !Ref GenerationQueue
+  DeadLetterQueueUrl:
+    Value: !Ref DeadLetterQueue

@@ -1,0 +1,16 @@
+{
+  "exam_type": "CTET",
+  "year": 2024,
+  "paper": "I",
+  "paper_id": "REPLACE-WITH-EXACT-PAPER-IDENTIFIER",
+  "session": "REPLACE-WITH-DATE-AND-SHIFT",
+  "booklet": "REPLACE-WITH-BOOKLET-CODE",
+  "language": "REPLACE-WITH-EXACT-LANGUAGE-SELECTION",
+  "language_i": "Hindi",
+  "language_ii": "English",
+  "kind": "question_paper",
+  "subject_option": "",
+  "columns": "auto",
+  "ocr": "auto",
+  "official": false
+}
